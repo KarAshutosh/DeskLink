@@ -1,0 +1,111 @@
+#!/bin/bash
+# dlcp: copy files between this Mac and your remote desktops, or desktop to desktop, through this Mac.
+#
+#   dlcp SOURCE... DEST
+#
+# SOURCE and DEST are either a Mac path (/Users/..., ./x, ~/x) or DESKTOP:PATH, where DESKTOP is a
+# desktop's DeskLink label (devbox-1) or its full hostname (devbox-1.example.com), and PATH
+# is absolute or relative to that desktop's home (~/ works too).
+#
+#   dlcp devbox-1:~/notes.txt devbox-2:~/inbox/        # desktop → desktop (into a folder)
+#   dlcp devbox-2:~/src/myapp ./                        # desktop → Mac (folders work)
+#   dlcp ~/Downloads/data.csv devbox-1:~/               # Mac → desktop
+#   dlcp devbox-1:~/a.txt devbox-2:~/b.txt              # single file to a new name
+#
+# DEST is a folder (created if missing) unless there's a single file SOURCE and DEST doesn't end in /
+# and isn't an existing folder, in which case it's the new file's path. Data streams through this Mac
+# (nothing is staged on disk), so desktops never connect to each other directly. `dlcp --list` shows
+# the desktop names you can use.
+
+set -uo pipefail
+
+CONFIG="$HOME/Library/Application Support/DeskLink/config.json"
+CM="$HOME/Library/Application Support/DeskLink/cm"
+
+die() { printf 'dlcp: %s\n' "$*" >&2; exit 1; }
+
+desktops() {   # prints "label<TAB>host" per desktop
+  [ -f "$CONFIG" ] || die "no DeskLink config at $CONFIG (open DeskLink once and add your desktops)"
+  /usr/bin/python3 -I - "$CONFIG" <<'PY'
+import json, sys
+for d in json.load(open(sys.argv[1])).get("desktops", []):
+    print(f"{d.get('label', '')}\t{d['host']}")
+PY
+}
+
+if [ "${1:-}" = "--list" ]; then desktops | awk -F'\t' '{printf "%-28s %s\n", $1, $2}'; exit 0; fi
+if [ $# -lt 2 ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1; fi
+
+resolve() {    # NAME → hostname
+  local name="$1"
+  desktops | awk -F'\t' -v n="$name" '$1==n || $2==n {print $2; exit}'
+}
+
+# Split "NAME:PATH" into host + path; plain Mac paths give host "".
+HOST="" RPATH=""
+split_arg() {
+  local a="$1" name
+  HOST="" RPATH="$a"
+  case "$a" in
+    /*|./*|../*|"~"*) return ;;
+    *:*) name="${a%%:*}"; [ -n "$name" ] || return
+         HOST="$(resolve "$name")"
+         [ -n "$HOST" ] || die "unknown desktop '$name' (see: dlcp --list)"
+         RPATH="${a#*:}"; [ -n "$RPATH" ] || RPATH="." ;;
+  esac
+}
+
+# Remote paths: "~/x" and "x" are relative to the desktop's home; quoted for the remote shell.
+remote_path() { local p="$1"; case "$p" in "~") p=".";; "~/"*) p="${p#~/}";; esac; printf '%q' "$p"; }
+
+socket_for() { printf '%s/%s' "$CM" "$(printf '%s' "$1" | shasum -a 256 | cut -c1-12)"; }
+run_on() {     # host, command → runs it there (reuses DeskLink's connection when it's open)
+  local host="$1"; shift
+  ssh -S "$(socket_for "$host")" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -T "$host" "$@"
+}
+
+is_dir() {     # host path → 0 if it's an existing folder
+  if [ -z "$1" ]; then [ -d "$2" ]; else run_on "$1" "test -d $(remote_path "$2")"; fi
+}
+
+tar_create() { # host dir name → tar stream on stdout
+  if [ -z "$1" ]; then COPYFILE_DISABLE=1 /usr/bin/tar -c -f - --no-mac-metadata --no-xattrs --no-acls -C "$2" "./$3"
+  else run_on "$1" "tar -c -f - -C $(remote_path "$2") -- $(printf '%q' "$3")"; fi
+}
+
+tar_extract() { # host dir → reads a tar stream
+  if [ -z "$1" ]; then mkdir -p "$2" && /usr/bin/tar -x -f - -C "$2"
+  else run_on "$1" "mkdir -p $(remote_path "$2") && tar -x -f - --warning=no-unknown-keyword -C $(remote_path "$2")"; fi
+}
+
+cat_out() { if [ -z "$1" ]; then cat -- "$2"; else run_on "$1" "cat -- $(remote_path "$2")"; fi; }
+cat_in()  {
+  if [ -z "$1" ]; then mkdir -p "$(dirname "$2")" && cat > "$2"
+  else run_on "$1" "mkdir -p \"\$(dirname $(remote_path "$2"))\" && cat > $(remote_path "$2")"; fi
+}
+
+label_of() { [ -z "$1" ] && echo "mac" || echo "${1%%.*}"; }
+
+args=("$@"); dest="${args[$#-1]}"; srcs=("${args[@]:0:$#-1}")
+split_arg "$dest"; DH="$HOST"; DP="$RPATH"
+
+# Single file to a new name?
+if [ ${#srcs[@]} -eq 1 ] && [[ "$DP" != */ ]] && ! is_dir "$DH" "$DP" 2>/dev/null; then
+  split_arg "${srcs[0]}"; SH="$HOST"; SP="$RPATH"
+  if ! is_dir "$SH" "$SP"; then
+    start=$(date +%s)
+    cat_out "$SH" "$SP" | cat_in "$DH" "$DP" || die "copy failed"
+    printf 'dlcp: %s:%s → %s:%s (%ss)\n' "$(label_of "$SH")" "$SP" "$(label_of "$DH")" "$DP" "$(( $(date +%s) - start ))"
+    exit 0
+  fi
+fi
+
+for s in "${srcs[@]}"; do
+  split_arg "$s"; SH="$HOST"; SP="${RPATH%/}"; [ -n "$SP" ] || SP="/"
+  dir="$(dirname "$SP")"; name="$(basename "$SP")"
+  start=$(date +%s)
+  tar_create "$SH" "$dir" "$name" | tar_extract "$DH" "$DP"
+  rc=("${PIPESTATUS[@]}")
+  [ "${rc[0]}" = 0 ] && [ "${rc[1]}" = 0 ] || die "copying $s failed (exit ${rc[*]})"
+  printf 'dlcp: %s:%s → %s:%s/ (%ss)\n' "$(label_of "$SH")" "$SP" "$(label_of "$DH")" "${DP%/}" "$(( $(date +%s) - start ))"
+done

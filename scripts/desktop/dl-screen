@@ -1,0 +1,550 @@
+#!/bin/bash
+# dl-screen version 1
+# DeskLink's helper for GNU screen sessions on a remote desktop. DeskLink copies it to
+# ~/.desklink/bin/dl-screen and calls it over SSH. Works with screen 4.1 and newer.
+#
+#   dl-screen ensure                    install screen if missing (sudo -n apt-get/dnf/yum), print ok / missing:<why>
+#   dl-screen list                      L|name|created|attached|claude   (running sessions)
+#                                       E|name|saved|claude|cwd          (ended, with a saved snapshot)
+#   dl-screen new NAME DIR [CMD_B64]    start a detached session in DIR; CMD is typed into its shell
+#   dl-screen open NAME [DIR]           interactive: attach, or (if it ended) show its saved output and
+#                                       offer a new shell / resuming Claude
+#   dl-screen shell [DIR]               interactive: start a new session shell-N (first free N) and attach
+#   dl-screen capture NAME [LINES]      recent output (history + screen)
+#   dl-screen snapshot                  save every running session's output, folder and Claude command
+#   dl-screen kill NAME                 end the session and forget its snapshot
+#   dl-screen forget NAME               forget an ended session's snapshot
+#   dl-screen rename OLD NEW            rename a session (running: screen's own name; ended: its snapshot)
+#
+# Snapshots live in ~/.desklink/screens (mode 700): NAME.txt (output) and NAME.meta.
+set -u
+
+export PATH="$HOME/.local/bin:$PATH"   # claude (native installer)
+STATE="$HOME/.desklink/screens"
+mkdir -p "$STATE" 2>/dev/null && chmod 700 "$HOME/.desklink" "$STATE" 2>/dev/null
+
+# Your login shell from the account database. $SHELL isn't reliable here: over an SSH session with a
+# terminal it can reach this script as /bin/bash even when your shell is zsh.
+LOGIN_SHELL="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)"
+[ -x "${LOGIN_SHELL:-}" ] || LOGIN_SHELL="${SHELL:-/bin/bash}"
+[ -x "$LOGIN_SHELL" ] || LOGIN_SHELL=/bin/bash
+export SHELL="$LOGIN_SHELL"
+
+# Display: without these, screen mangles UTF-8 (box drawing, ✔, emoji: everything Claude Code draws)
+# and reports an 8-colour terminal. -U puts screen in UTF-8 mode on both start and attach; the
+# locale must be UTF-8 too; screen-256color gives programs 256 colours where terminfo has it.
+case "${LC_ALL:-${LANG:-}}" in
+  *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) ;;
+  *) if locale -a 2>/dev/null | grep -qix 'c.utf-\?8'; then export LANG=C.UTF-8; else export LANG=en_US.UTF-8; fi
+     unset LC_ALL ;;
+esac
+SCREEN_TERM=screen
+infocmp screen-256color >/dev/null 2>&1 && SCREEN_TERM=screen-256color
+# Scrolling: by default screen puts the Mac's terminal on its alternate screen, where Terminal.app
+# turns each scroll-wheel tick into an arrow key (so scrolling cycled shell history and typed stray
+# input into Claude) and there's no scrollback to scroll. DeskLink's sessions start with their own
+# screenrc, which reads your ~/.screenrc and then turns that off for xterm-like terminals, so the wheel
+# scrolls Terminal's own scrollback and selecting text works as usual. (A per-user terminfo entry
+# can't do this: screen is setgid, so it ignores ~/.terminfo.)
+DL_RC="$HOME/.desklink/screenrc"
+write_rc() {
+  local want
+  want="# Written by DeskLink (dl-screen) for its screen sessions; edit ~/.screenrc instead.
+$( [ -f "$HOME/.screenrc" ] && printf 'source %s\n' "$HOME/.screenrc" )
+# No alternate screen on the Mac's terminal, so scrolling uses Terminal's scrollback.
+termcapinfo xterm*|screen*|tmux*|rxvt* ti@:te@"
+  [ "$(cat "$DL_RC" 2>/dev/null)" = "$want" ] || { printf '%s\n' "$want" > "$DL_RC.tmp" && mv "$DL_RC.tmp" "$DL_RC"; }
+}
+write_rc
+
+# Mouse: programs can ask the terminal to report mouse clicks and movement (Claude Code does, at
+# times), and screen 4.x relays that to Terminal unconditionally; no setting stops it. Terminal then
+# sends a report for every pointer movement, which shows up as text ("1;15M30;15M…") and Terminal
+# stops handling scrolling and selection itself. DeskLink's windows attach through this small relay,
+# which passes everything through unchanged except requests to turn mouse reporting on.
+NOMOUSE_PY='
+import os, pty, sys, tty, termios, signal, select, fcntl, re
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+def winch(*_):
+    try: fcntl.ioctl(fd, termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))
+    except OSError: pass
+winch(); signal.signal(signal.SIGWINCH, winch)
+saved = termios.tcgetattr(0) if os.isatty(0) else None
+if saved: tty.setraw(0)
+# Mouse-reporting modes: 9 (X10), 1000-1003 (clicks, drag, motion), 1005/1006/1015 (encodings).
+MODES = rb"(?:9|100[0-6]|1015)"
+on = re.compile(rb"\x1b\[\?" + MODES + rb"(?:;" + MODES + rb")*h")
+partial = re.compile(rb"\x1b(?:\[[0-9;?]*)?\Z")
+def write_all(f, b):
+    while b:
+        b = b[os.write(f, b):]
+held = b""
+try:
+    while True:
+        try: ready, _, _ = select.select([0, fd], [], [])
+        except InterruptedError: continue
+        if fd in ready:
+            try: data = os.read(fd, 65536)
+            except OSError: break
+            if not data: break
+            data = held + data; held = b""
+            m = partial.search(data, max(0, len(data) - 32))   # a sequence split across reads waits
+            if m: held, data = data[m.start():], data[:m.start()]
+            write_all(1, on.sub(b"", data))
+        if 0 in ready:
+            data = os.read(0, 65536)
+            if not data: break
+            write_all(fd, data)
+finally:
+    if saved: termios.tcsetattr(0, termios.TCSADRAIN, saved)
+_, status = os.waitpid(pid, 0)
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+'
+
+# Terminal's window title for a session: "<session name> - <desktop>" (screen's %S follows renames),
+# instead of screen's default "[screen 0: bash]". Set on every attach and after a rename, so sessions
+# made before this existed get it too.
+SHORT_HOST="$(hostname -s 2>/dev/null)"; SHORT_HOST="${SHORT_HOST#$(id -un)-}"
+set_title() { screen -S "$1" -X hardstatus string "%S - ${SHORT_HOST//%/%%}" >/dev/null 2>&1; }
+
+# Before attaching, the session's earlier history is printed, so it's already in Terminal's scrollback.
+attach() {
+  local h; h="$(mktemp "$STATE/.hist.XXXXXX")"
+  # screen redraws the last <window height> lines when it attaches, so replay everything above those.
+  hardcopy "$1" "$h" history-only "$(stty size 2>/dev/null | cut -d' ' -f1)"
+  if [ -s "$h" ]; then printf '\033[2m'; cat "$h"; printf '\033[0m\n'; fi
+  rm -f "$h"
+  set_title "$1"
+  # A window still in mouse mode from before stops reporting now.
+  [ -t 1 ] && printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l'
+  if [ -t 0 ] && command -v python3 >/dev/null 2>&1; then
+    exec python3 -c "$NOMOUSE_PY" screen -U -d -r "$1"
+  fi
+  exec screen -U -d -r "$1"
+}
+
+valid_name() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; }
+
+# "PID.NAME" of the running session called exactly NAME (screen matches prefixes otherwise). Sockets left
+# by a screen that was killed (kill -9, the OOM killer, a reboot that kept /run) show as "Dead": skip them.
+sid() {
+  screen -ls 2>/dev/null | awk -v n="$1" '
+    $1 ~ /^[0-9]+\./ && !/\(Dead/ { i = index($1, "."); if (substr($1, i + 1) == n) { print $1; exit } }'
+}
+
+# Every running session: "PID.NAME<TAB>attached(0|1)".
+sessions() {
+  screen -ls 2>/dev/null | awk '
+    $1 ~ /^[0-9]+\./ && !/\(Dead/ { a = ($0 ~ /[Aa]ttached/) ? 1 : 0; print $1 "\t" a }'
+}
+
+# The shell running in a session's first window (the screen process's child).
+shell_pid() { ps -o pid= --ppid "${1%%.*}" 2>/dev/null | head -1 | tr -d ' '; }
+
+# The shell's direct child, if it's Claude Code (`claude …` or a path ending in /claude).
+# Prints "PID<TAB>command line".
+claude_child() {
+  local sh="$1" pid args
+  [ -n "$sh" ] || return 1
+  while read -r pid args; do
+    if [[ "$args" =~ ^([^[:space:]]*/)?claude([[:space:]]|$) ]]; then
+      printf '%s\t%s\n' "$pid" "$args"; return 0
+    fi
+  done < <(ps -o pid=,args= --ppid "$sh" 2>/dev/null)
+  return 1
+}
+
+# Every process under PID (children, grandchildren, …).
+descendants() {
+  local p c
+  for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do echo "$c"; descendants "$c"; done
+}
+
+created_at() {
+  local e; e="$(ps -o etimes= -p "${1%%.*}" 2>/dev/null | tr -d ' ')"
+  [ -n "$e" ] && echo $(( $(date +%s) - e )) || echo 0
+}
+
+trim_blank_tail() { awk '{ l[NR] = $0 } END { n = NR; while (n > 0 && l[n] ~ /^[[:space:]]*$/) n--; for (i = 1; i <= n; i++) print l[i] }'; }
+
+# Renders a terminal byte stream (what screen sends a display) into plain text lines: enough of
+# VT100/xterm for screen's own redraws (cursor moves, erases, scrolling region; colours ignored).
+RENDER_PY='
+import sys, re, unicodedata
+rows, cols = int(sys.argv[1]), int(sys.argv[2])
+data = sys.stdin.buffer.read().decode("utf-8", "replace")
+# Drop what screen sends when the hidden display detaches (cursor-key reset, then "[detached from").
+k = data.find("[detached from")
+if k >= 0:
+    j = data.rfind("\x1b[?1l", 0, k)
+    data = data[:j if j >= 0 else k]
+g = [[" "] * cols for _ in range(rows)]
+y = x = 0; top, bot = 0, rows - 1; saved = (0, 0)
+def scroll():
+    global g
+    g = g[:top] + g[top + 1:bot + 1] + [[" "] * cols] + g[bot + 1:]
+def put(ch):
+    global x, y
+    w = 2 if unicodedata.east_asian_width(ch) in "WF" else (0 if unicodedata.combining(ch) else 1)
+    if w == 0: return
+    if x + w > cols:
+        x = 0; y += 1
+        if y > bot: y = bot; scroll()
+    g[y][x] = ch
+    if w == 2 and x + 1 < cols: g[y][x + 1] = ""
+    x += w
+i, n = 0, len(data)
+csi = re.compile(r"\x1b\[([?!>=]?)([0-9;]*)([ -/]*)([@-~])")
+while i < n:
+    c = data[i]
+    if c == "\x1b":
+        m = csi.match(data, i)
+        if m:
+            i = m.end(); priv, args, _, f = m.groups()
+            a = [int(v) if v else 0 for v in args.split(";")] if args else []
+            p = lambda k, d=1: (a[k] if len(a) > k and a[k] else d)
+            if priv == "?" and f in "hl" and any(v in (47, 1047, 1049) for v in a):
+                if f == "h": g = [[" "] * cols for _ in range(rows)]; y = x = 0   # screen starts drawing
+                else: break                                                     # screen handed the terminal back
+            if priv: continue
+            if f in "Hf": y, x = min(p(0) - 1, rows - 1), min(p(1) - 1, cols - 1)
+            elif f == "A": y = max(y - p(0), 0)
+            elif f == "B": y = min(y + p(0), rows - 1)
+            elif f == "C": x = min(x + p(0), cols - 1)
+            elif f == "D": x = max(x - p(0), 0)
+            elif f == "G": x = min(p(0) - 1, cols - 1)
+            elif f == "d": y = min(p(0) - 1, rows - 1)
+            elif f == "J":
+                k = p(0, 0)
+                if k == 0: g[y][x:] = [" "] * (cols - x); [g.__setitem__(r, [" "] * cols) for r in range(y + 1, rows)]
+                elif k == 1: [g.__setitem__(r, [" "] * cols) for r in range(0, y)]; g[y][:x + 1] = [" "] * (x + 1)
+                else: g = [[" "] * cols for _ in range(rows)]
+            elif f == "K":
+                k = p(0, 0)
+                if k == 0: g[y][x:] = [" "] * (cols - x)
+                elif k == 1: g[y][:x + 1] = [" "] * (x + 1)
+                else: g[y] = [" "] * cols
+            elif f == "r": top, bot = p(0) - 1, min(p(1, rows), rows) - 1; y = x = 0
+            elif f == "L":
+                for _ in range(p(0)): g = g[:y] + [[" "] * cols] + g[y:bot] + g[bot + 1:]
+            elif f == "M":
+                for _ in range(p(0)): g = g[:y] + g[y + 1:bot + 1] + [[" "] * cols] + g[bot + 1:]
+            elif f == "P": g[y][x:] = (g[y][x + p(0):] + [" "] * p(0))[:cols - x]
+            elif f == "X": g[y][x:x + p(0)] = [" "] * min(p(0), cols - x)
+            elif f == "@": g[y][x:] = ([" "] * p(0) + g[y][x:])[:cols - x]
+            elif f == "s": saved = (y, x)
+            elif f == "u": y, x = saved
+            continue
+        nx = data[i + 1] if i + 1 < n else ""
+        if nx == "]":  # OSC: skip to BEL or ST
+            j = i + 2
+            while j < n and data[j] != "\x07" and data[j:j + 2] != "\x1b\\": j += 1
+            i = j + (1 if j < n and data[j] == "\x07" else 2); continue
+        if nx in "()*+": i += 3; continue
+        if nx == "7": saved = (y, x)
+        elif nx == "8": y, x = saved
+        elif nx == "M":
+            if y == top: g = g[:top] + [[" "] * cols] + g[top:bot] + g[bot + 1:]
+            else: y = max(y - 1, 0)
+        elif nx == "D":
+            y += 1
+            if y > bot: y = bot; scroll()
+        elif nx == "E": x = 0; y += 1; y = min(y, bot)
+        i += 2; continue
+    i += 1
+    if c == "\r": x = 0
+    elif c == "\n":
+        y += 1
+        if y > bot: y = bot; scroll()
+    elif c == "\b": x = max(x - 1, 0)
+    elif c == "\t": x = min((x // 8 + 1) * 8, cols - 1)
+    elif c < " " or c == "\x7f": pass
+    else: put(c)
+out = ["".join(r).rstrip() for r in g]
+while out and not out[-1]: out.pop()
+sys.stdout.write("\n".join(out) + ("\n" if out else ""))
+'
+
+# A session's text: its history (from screen's hardcopy) plus the visible screen. hardcopy in screen
+# 4.x keeps only the low byte of each character, so non-ASCII text comes out corrupted (─ as NUL,
+# ╭ as "m"); the visible screen is therefore taken the way a terminal sees it, by briefly attaching a
+# hidden display of the window's exact size (so nothing resizes) and rendering screen's redraw.
+# History lines keep hardcopy's text with control bytes blanked.
+hardcopy() {  # $1 = PID.NAME, $2 = output file, $3 = "history-only" for just the lines above the screen ($4 = its height)
+  local tmp rows=0 cols=0 sh tty sz
+  tmp="$(mktemp "$STATE/.hc.XXXXXX")" || return 1
+  screen -S "$1" -p 0 -X hardcopy -h "$tmp" 2>/dev/null
+  local i; for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$tmp" ] && break; sleep 0.1; done
+  sh="$(shell_pid "$1")"
+  tty="$( [ -n "$sh" ] && ps -o tty= -p "$sh" 2>/dev/null | tr -d ' ')"
+  if [ -n "$tty" ] && [ "$tty" != "?" ] && sz="$(stty -F "/dev/$tty" size 2>/dev/null)"; then
+    rows="${sz% *}"; cols="${sz#* }"
+  fi
+  if [ "${3:-}" = history-only ]; then
+    [ "${4:-0}" -gt 0 ] 2>/dev/null && rows="$4"
+    if [ "$rows" -gt 0 ] 2>/dev/null; then
+      head -n "-$rows" "$tmp" | LC_ALL=C tr '\000-\010\013-\037\177' ' ' | LC_ALL=C sed 's/[\x80-\xff]/·/g' \
+        | awk 'NF { seen = 1 } seen' | trim_blank_tail > "$2"
+    else : > "$2"; fi
+  elif [ "$rows" -gt 0 ] 2>/dev/null && command -v python3 >/dev/null 2>&1 && command -v script >/dev/null 2>&1; then
+    local raw; raw="$(mktemp "$STATE/.raw.XXXXXX")"
+    # The hidden display detaches itself with Ctrl-a d (only that display; never a signal: SIGTERM to
+    # a screen 4.8 client ends the whole session).
+    # Input stays open well past the detach: if it closed first, script would pass an end-of-input
+    # (Ctrl-D) into the session and its shell would exit. script ends as soon as the display detaches.
+    # If the detach ever hangs, the fallback is a hang-up (leaves a stale display; never ends a session).
+    ( sleep 0.6; printf '\001d'; sleep 4 ) | TERM=xterm-256color timeout -s HUP 3 script -q -c "stty rows $rows columns $cols; exec screen -U -x '$1'" /dev/null > "$raw" 2>/dev/null
+    {
+      # History: hardcopy minus its last $rows lines (the screen), control bytes blanked, high bytes as ·
+      head -n "-$rows" "$tmp" | LC_ALL=C tr '\000-\010\013-\037\177' ' ' | LC_ALL=C sed 's/[\x80-\xff]/·/g' \
+        | awk 'NF { seen = 1 } seen'
+      python3 -c "$RENDER_PY" "$rows" "$cols" < "$raw"
+    } | trim_blank_tail > "$2"
+    rm -f "$raw"
+  else
+    LC_ALL=C tr '\000-\010\013-\037\177' ' ' < "$tmp" | trim_blank_tail > "$2"
+  fi
+  rm -f "$tmp"
+}
+
+meta_get() { sed -n "s/^$2=//p" "$STATE/$1.meta" 2>/dev/null | head -1; }
+
+# Claude's conversation for a folder: the newest transcript written since the process started.
+claude_conversation() {  # $1 = claude pid, $2 = its folder
+  local dir="$HOME/.claude/projects/$(printf '%s' "$2" | sed 's#[/.]#-#g')" start f
+  [ -d "$dir" ] || return 1
+  start="$(created_at "$1")"
+  f="$(ls -t "$dir"/*.jsonl 2>/dev/null | head -1)"
+  [ -n "$f" ] && [ "$(stat -c %Y "$f")" -ge "$start" ] && basename "$f" .jsonl
+}
+
+snapshot_one() {  # $1 = PID.NAME
+  local name="${1#*.}" sh cwd cl cpid cargs conv=""
+  valid_name "$name" || return 0
+  sh="$(shell_pid "$1")"
+  cwd="$( [ -n "$sh" ] && readlink "/proc/$sh/cwd" 2>/dev/null)"
+  local txt meta; txt="$(mktemp "$STATE/.snap.XXXXXX")" meta="$(mktemp "$STATE/.snap.XXXXXX")"
+  hardcopy "$1" "$txt"
+  cargs=""
+  if cl="$(claude_child "$sh")"; then
+    cpid="${cl%%$'\t'*}"; cargs="${cl#*$'\t'}"
+    conv="$(claude_conversation "$cpid" "$(readlink "/proc/$cpid/cwd" 2>/dev/null || echo "$cwd")")"
+  fi
+  {
+    echo "saved=$(date +%s)"
+    echo "cwd=$cwd"
+    echo "claude_b64=$(printf '%s' "$cargs" | base64 -w0)"
+    echo "conversation=$conv"
+  } > "$meta"
+  # Capturing takes about a second; the session may have been killed or renamed meanwhile. Only
+  # keep the snapshot if it's still running under this name, so a killed or renamed session
+  # doesn't come back as "ended".
+  (
+    flock 9
+    if [ "$(sid "$name")" = "$1" ]; then mv -f "$txt" "$STATE/$name.txt"; mv -f "$meta" "$STATE/$name.meta"
+    else rm -f "$txt" "$meta"; fi
+  ) 9>"$STATE/.lock"
+}
+
+# Runs "$@" holding the snapshot lock, so it can't interleave with a snapshot being saved.
+locked() { ( flock 9; "$@" ) 9>"$STATE/.lock"; }
+
+# Start NAME detached in DIR. If PREV (a saved output file) is given, the new shell first prints it,
+# so the old output stays in the window, then becomes a normal login shell.
+start() {  # $1 name, $2 dir, $3 prev-output file (optional), $4 label for it
+  local name="$1" dir="${2:-$HOME}"
+  dir="${dir/#\~/$HOME}"
+  [ -d "$dir" ] || dir="$HOME"
+  # The shell is passed as an argument: screen doesn't reliably pass $SHELL through to the window.
+  ( cd "$dir" && screen -U -c "$DL_RC" -T "$SCREEN_TERM" -dmS "$name" bash -c '
+      if [ -n "$1" ] && [ -s "$1" ]; then
+        cat "$1"; rm -f "$1"
+        printf "\n\033[2m──── restored output (session ended; last saved %s) ────\033[0m\n" "$2"
+      fi
+      export SHELL="$3"
+      export CLAUDE_CODE_DISABLE_MOUSE=1   # Claude Code: leave the mouse to Terminal
+      exec -a "-${3##*/}" "$3"' _ "${3:-}" "${4:-}" "$LOGIN_SHELL" )
+  local i; for i in $(seq 1 30); do [ -n "$(sid "$name")" ] && return 0; sleep 0.1; done
+  return 1
+}
+
+# Type a command into a session's shell exactly as written (paste, so ^X and \ aren't interpreted).
+type_in() {  # $1 PID.NAME, $2 command
+  local f; f="$(mktemp "$STATE/.cmd.XXXXXX")" || return 1
+  printf '%s\n' "$2" > "$f"
+  sleep "${3:-1}"
+  screen -S "$1" -p 0 -X readbuf "$f" && screen -S "$1" -p 0 -X paste .
+  local rc=$?; sleep 0.2; rm -f "$f"; return $rc
+}
+
+resume_command() {  # from a saved Claude command line: drop old continue/resume flags, add ours
+  local name="$1" args conv out=() skip=0 seen=0 w
+  args="$(meta_get "$name" claude_b64 | base64 -d 2>/dev/null)"
+  [ -n "$args" ] || return 1
+  conv="$(meta_get "$name" conversation)"
+  for w in $args; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    if [ "$seen" = 0 ]; then
+      # Everything up to and including the claude word stays as it was.
+      [[ "$w" == claude || "$w" == */claude ]] && seen=1
+      out+=("$w")
+      continue
+    fi
+    case "$w" in
+      -c|--continue|--resume=*) ;;
+      -r|--resume) skip=1 ;;
+      *) out+=("$w") ;;
+    esac
+  done
+  if [ -n "$conv" ]; then out+=(--resume "$conv"); else out+=(--continue); fi
+  echo "${out[*]}"
+}
+
+cmd="${1:-}"; shift 2>/dev/null
+case "$cmd" in
+  ensure)
+    if command -v screen >/dev/null 2>&1; then echo ok; exit 0; fi
+    if ! sudo -n true 2>/dev/null; then echo "missing:screen isn't installed and sudo needs a password here"; exit 0; fi
+    # A fresh machine's package lists can be empty or stale: update if the install fails. apt's lock
+    # timeout doesn't cover the lists lock `update` takes, so retry it while another apt is busy.
+    if command -v apt-get >/dev/null 2>&1; then
+      apt() { sudo -n DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=120 "$@" >/dev/null 2>&1; }
+      apt install screen || { for i in 1 2 3 4 5 6 7 8 9 10 11 12; do apt update && break; sleep 5; done; apt install screen; }
+    elif command -v dnf >/dev/null 2>&1; then sudo -n dnf -y -q install screen >/dev/null 2>&1
+    elif command -v yum >/dev/null 2>&1; then sudo -n yum -y -q install screen >/dev/null 2>&1; fi
+    command -v screen >/dev/null 2>&1 && echo ok || echo "missing:couldn't install screen (install GNU screen with your package manager)"
+    ;;
+
+  list)
+    screen -wipe >/dev/null 2>&1   # clears only dead sockets (see sid)
+    live=" "
+    while IFS=$'\t' read -r s att; do
+      name="${s#*.}"; valid_name "$name" || continue
+      c=0; claude_child "$(shell_pid "$s")" >/dev/null && c=1
+      printf 'L|%s|%s|%s|%s\n' "$name" "$(created_at "$s")" "$att" "$c"
+      live="$live$name "
+    done < <(sessions)
+    for m in "$STATE"/*.meta; do
+      [ -f "$m" ] || continue
+      name="$(basename "$m" .meta)"
+      [[ "$live" == *" $name "* ]] && continue
+      c=0; [ -n "$(meta_get "$name" claude_b64)" ] && c=1
+      printf 'E|%s|%s|%s|%s\n' "$name" "$(meta_get "$name" saved)" "$c" "$(meta_get "$name" cwd)"
+    done
+    ;;
+
+  new)
+    name="${1:-}"; dir="${2:-}"; b64="${3:-}"
+    valid_name "$name" || { echo "Invalid session name" >&2; exit 2; }
+    [ -n "$(sid "$name")" ] && { echo "A session called $name is already running" >&2; exit 1; }
+    rm -f "$STATE/$name.txt" "$STATE/$name.meta"
+    start "$name" "$dir" || { echo "screen didn't start" >&2; exit 1; }
+    if [ -n "$b64" ]; then
+      c="$(printf '%s' "$b64" | base64 -d)"
+      [ -n "$c" ] && type_in "$(sid "$name")" "$c" 1.5
+    fi
+    exit 0
+    ;;
+
+  open)
+    name="${1:-}"; dir="${2:-}"
+    valid_name "$name" || { echo "Invalid session name"; exit 2; }
+    command -v screen >/dev/null 2>&1 || { "$0" ensure | grep -q '^ok' || { echo "screen isn't installed on this desktop."; exec -a "-${LOGIN_SHELL##*/}" "$LOGIN_SHELL"; }; }
+    s="$(sid "$name")"
+    [ -n "$s" ] && attach "$s"
+    if [ -f "$STATE/$name.meta" ]; then
+      saved="$(meta_get "$name" saved)"; when="$(date -d "@${saved:-0}" '+%a %d %b %H:%M' 2>/dev/null)"
+      cwd="$(meta_get "$name" cwd)"; [ -n "$cwd" ] || cwd="${dir:-$HOME}"
+      clear
+      [ -s "$STATE/$name.txt" ] && cat "$STATE/$name.txt"
+      printf '\n\033[1;33m──── "%s" has ended (the desktop restarted, or the session was closed). Output above was saved %s. ────\033[0m\n' "$name" "$when"
+      resume="$(resume_command "$name")"
+      printf '  \033[1mn\033[0m  New shell in %s\n' "$cwd"
+      [ -n "$resume" ] && printf '  \033[1mc\033[0m  Resume Claude there:  %s\n' "$resume"
+      printf '  \033[1mq\033[0m  Close\n'
+      while true; do
+        read -r -n 1 -p "Choose: " choice; echo
+        case "$choice" in
+          n|N) resume=""; break ;;
+          c|C) [ -n "$resume" ] && break ;;
+          q|Q) exit 0 ;;
+        esac
+      done
+      prev="$STATE/.prev-$name.txt"
+      if [ -s "$STATE/$name.txt" ]; then mv "$STATE/$name.txt" "$prev"; else prev=""; fi
+      rm -f "$STATE/$name.meta"
+      start "$name" "$cwd" "$prev" "$when" || { echo "screen didn't start"; exit 1; }
+      [ -n "$resume" ] && type_in "$(sid "$name")" "$resume" 1.5
+    else
+      start "$name" "$dir" || { echo "screen didn't start"; exit 1; }
+    fi
+    attach "$(sid "$name")"
+    ;;
+
+  shell)
+    command -v screen >/dev/null 2>&1 || { "$0" ensure | grep -q '^ok' || { echo "screen isn't installed on this desktop."; exec -a "-${LOGIN_SHELL##*/}" "$LOGIN_SHELL"; }; }
+    n=1
+    while [ -n "$(sid "shell-$n")" ] || [ -f "$STATE/shell-$n.meta" ]; do n=$((n + 1)); done
+    printf '\033]0;%s\007' "shell-$n — $(hostname -s)"
+    start "shell-$n" "${1:-$HOME}" || { echo "screen didn't start"; exit 1; }
+    attach "$(sid "shell-$n")"
+    ;;
+
+  capture)
+    name="${1:-}"; lines="${2:-60}"
+    s="$(sid "$name")"
+    if [ -n "$s" ]; then
+      out="$(mktemp "$STATE/.cap.XXXXXX")"; hardcopy "$s" "$out"; tail -n "$lines" "$out"; rm -f "$out"
+    elif [ -f "$STATE/$name.txt" ]; then
+      tail -n "$lines" "$STATE/$name.txt"
+    fi
+    ;;
+
+  snapshot)
+    while IFS=$'\t' read -r s _; do snapshot_one "$s"; done < <(sessions)
+    ;;
+
+  kill)
+    name="${1:-}"; valid_name "$name" || exit 2
+    s="$(sid "$name")"
+    if [ -n "$s" ]; then
+      # Some programs leave helpers behind when their terminal goes away (Claude Code's telemetry
+      # server, for one), so note everything the session started and stop what's still running.
+      kids="$(descendants "${s%%.*}")"
+      locked screen -S "$s" -X quit
+      sleep 1
+      [ -n "$kids" ] && kill $kids 2>/dev/null
+    fi
+    locked rm -f "$STATE/$name.txt" "$STATE/$name.meta"
+    ;;
+
+  forget)
+    name="${1:-}"; valid_name "$name" || exit 2
+    locked rm -f "$STATE/$name.txt" "$STATE/$name.meta"
+    ;;
+
+  rename)
+    old="${1:-}"; new="${2:-}"
+    valid_name "$old" || { echo "Invalid session name: $old" >&2; exit 2; }
+    valid_name "$new" || { echo "Use letters, digits, - or _ (up to 64)." >&2; exit 2; }
+    [ "$old" = "$new" ] && exit 0
+    exec 9>"$STATE/.lock"; flock 9
+    if [ -n "$(sid "$new")" ] || [ -f "$STATE/$new.meta" ]; then echo "A session called $new already exists." >&2; exit 1; fi
+    s="$(sid "$old")"
+    if [ -n "$s" ]; then
+      screen -S "$s" -X sessionname "$new" 2>/dev/null
+      i=0; while [ -z "$(sid "$new")" ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
+      [ -n "$(sid "$new")" ] || { echo "screen didn't rename $old." >&2; exit 1; }
+      set_title "$(sid "$new")"   # redraws the title in windows already attached
+    elif [ ! -f "$STATE/$old.meta" ]; then
+      echo "No session called $old." >&2; exit 1
+    fi
+    # Saved output follows the session.
+    for ext in txt meta; do [ -f "$STATE/$old.$ext" ] && mv -f "$STATE/$old.$ext" "$STATE/$new.$ext"; done
+    exit 0
+    ;;
+
+  *) sed -n '4,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
